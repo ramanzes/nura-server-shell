@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Переход на Wi-Fi, если шлюз за проводом не отвечает. Включение: systemctl enable --now nura-netwatch@usb0
+[Unit]
+Description=Fail over to Wi-Fi when the gateway behind %i stops answering
+After=NetworkManager.service
+Requires=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nura-netwatch %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
