@@ -15,14 +15,20 @@ G='\033[1;32m'; R='\033[1;31m'; Y='\033[1;33m'; D='\033[0;37m'; W='\033[1;37m'; 
 USR=$(awk -F: '$3>=10000 && $3<60000 {print $1; exit}' /etc/passwd)
 HOM=$(awk -F: -v u="$USR" '$1==u {print $6}' /etc/passwd)
 
-# Крупный шрифт: 16x32 удвоенный до 32x64 (33x30 символов), при отказе — без удвоения.
+# Крупный шрифт: на высоких экранах 16x32 удваивается до 32x64 (33x30 на 1080p).
+# На 720x1280 удвоение даёт всего 22x20 — табло не помещается, поэтому там 16x32 (45x40).
 # Проверяется в каждом цикле: при загрузке tty1 может быть ещё в графическом режиме
 # (заставка plymouth), ядро тогда отказывает в смене шрифта, и табло оставалось
 # мелким (8x16, 135 колонок) до перезапуска сервиса.
 big_font() {
   cols=$(stty -F "$TTY" size 2>/dev/null | cut -d' ' -f2)
-  [ "${cols:-0}" -gt 0 ] && [ "$cols" -le 70 ] && return   # 33 (32x64) или 67 (16x32)
-  setfont -C "$TTY" -d ter-v32b 2>/dev/null || setfont -C "$TTY" ter-v32b 2>/dev/null
+  [ "${cols:-0}" -gt 0 ] && [ "$cols" -le 70 ] && return   # 33 (32x64) или 45/67 (16x32)
+  h=$(cut -d, -f2 /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+  if [ "${h:-0}" -ge 1600 ]; then
+    setfont -C "$TTY" -d ter-v32b 2>/dev/null || setfont -C "$TTY" ter-v32b 2>/dev/null
+  else
+    setfont -C "$TTY" ter-v32b 2>/dev/null
+  fi
   printf '\033[2J' >"$TTY" 2>/dev/null
 }
 big_font

@@ -1,0 +1,344 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 ramanzes — https://github.com/ramanzes/nura-server-shell
+# nura-alert: письмо на почту, когда на телефоне-сервере что-то не так — и когда наладилось.
+#
+# Следит за тем, что обычно падает «молча» и на сутки: диск отмонтировался или ушёл в аварийный
+# режим, Docker остановлен, контейнер не запущен или unhealthy, телефон перестал заряжаться,
+# батарея садится, у сетевого интерфейса пропал линк.
+#
+# Проблема, которая держится дольше THRESHOLD секунд, уходит одним письмом; когда она
+# решается — письмо «восстановилось» с длительностью. Нерешённая проблема напомнит о себе
+# раз в REPEAT секунд. Письма, которые не удалось отправить (нет сети), копятся и уходят позже.
+#
+# Настройка — /etc/conf.d/nura-alert (пример: config/nura-alert.conf). Отправка — ssmtp
+# напрямую на почтовый сервер получателя, без паролей: /etc/nura-alert/ssmtp.conf.
+#
+#   nura-alert           работать в цикле (из службы)
+#   nura-alert --check   показать проблемы и состояние, ничего не отправляя
+#   nura-alert --test    отправить тестовое письмо и выйти
+
+CONF=${CONF:-/etc/conf.d/nura-alert}
+SSMTP_CONF=${SSMTP_CONF:-/etc/nura-alert/ssmtp.conf}
+[ -r "$CONF" ] && . "$CONF"
+STATE=${STATE:-/run/nura-alert}
+
+: "${MAIL_TO:?nura-alert: задайте MAIL_TO в $CONF}"
+MAIL_FROM=${MAIL_FROM:-nura-alert@$(hostname)}
+TAG=${TAG:-}                    # пометка в теме письма (например, для пробных запусков)
+THRESHOLD=${THRESHOLD:-300}     # столько секунд проблема должна держаться до письма
+INTERVAL=${INTERVAL:-60}        # секунд между проверками
+REPEAT=${REPEAT:-43200}         # напоминать о нерешённой проблеме раз в ... секунд (0 — не напоминать)
+GRACE=${GRACE:-300}             # после загрузки столько секунд не проверять
+WATCH_MOUNTS=${WATCH_MOUNTS:-}  # точки монтирования, которые должны быть смонтированы rw
+DISK_UUID=${DISK_UUID:-}        # UUID диска: отличить «диск виден» от «диска нет»
+USB_MUST=${USB_MUST:-}          # vid:pid=подпись_без_пробелов — что должно быть на шине USB
+WATCH_DOCKER=${WATCH_DOCKER:-1} # следить ли за демоном и контейнерами Docker
+CHARGER=${CHARGER:-}            # power_supply зарядки (пусто — не проверять)
+BATTERY=${BATTERY:-}            # power_supply батареи (пусто — не проверять)
+LOW_CAP=${LOW_CAP:-30}          # % заряда, при которых тревога, если телефон разряжается
+WATCH_LINKS=${WATCH_LINKS:-}    # интерфейсы, у которых должен быть линк
+TAIL_LOGS=${TAIL_LOGS:-}        # журналы, которые приложить к письму
+
+NL='
+'
+TAB='	'                      # разделитель «ключ<таб>описание»
+
+log() { logger -t nura-alert "$*" 2>/dev/null; echo "nura-alert: $(date '+%F %T') $*"; }
+
+# С таймаутом, если в системе есть timeout: зависшая команда не должна остановить проверки.
+limited() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi
+}
+
+usb_present() {   # usb_present <vid:pid>
+  local d
+  for d in /sys/bus/usb/devices/[0-9]*; do
+    [ "$(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)" = "$1" ] && return 0
+  done
+  return 1
+}
+
+battery_cap() { cat "/sys/class/power_supply/$BATTERY/capacity" 2>/dev/null || echo '?'; }
+
+# --- Проверки: каждая печатает строки «ключ<таб>описание», по одной на проблему -------------
+
+disk_why() {   # почему не смонтировано — в одну строку
+  local e gone=""
+  if [ -n "$DISK_UUID" ] && [ -e "/dev/disk/by-uuid/$DISK_UUID" ]; then
+    echo "диск виден в системе, но не смонтирован"
+    return
+  fi
+  for e in $USB_MUST; do
+    usb_present "${e%%=*}" || gone="$gone; нет: ${e#*=} (${e%%=*})"
+  done
+  [ -n "$gone" ] && echo "диск не определился$(echo "$gone" | tr '_' ' ')" || echo "диск не определился"
+}
+
+check_disk() {
+  local m l miss="" ro=""
+  for m in $WATCH_MOUNTS; do
+    l=$(awk -v m="$m" '$2==m{print; exit}' /proc/mounts)
+    if [ -z "$l" ]; then miss="$miss $m"
+    elif ! printf '%s\n' "$l" | grep -q ' rw,'; then ro="$ro $m"; fi
+  done
+  if [ -n "$miss" ]; then
+    printf 'disk\tДиск: не смонтирован%s — %s\n' "$miss" "$(disk_why)"
+  elif [ -n "$ro" ]; then
+    printf 'disk\tДиск: смонтирован только для чтения%s (%s) — файловая система в аварийном режиме\n' \
+      "$ro" "$(awk -v m="${ro# }" '$2==m{print $4; exit}' /proc/mounts)"
+  fi
+}
+
+check_docker() {
+  local ids
+  [ "$WATCH_DOCKER" = 1 ] && command -v docker >/dev/null 2>&1 || return 0
+  if ! ids=$(limited 20 docker ps -aq 2>/dev/null) || [ -z "$ids" ]; then
+    # демон не отвечает или контейнеров нет (пустой каталог данных — диск другой или пустой)
+    if limited 20 docker info >/dev/null 2>&1; then
+      printf 'dockerd\tDocker: контейнеров нет — похоже, смонтирован пустой или чужой каталог данных\n'
+    else
+      printf 'dockerd\tDocker: демон не запущен\n'
+    fi
+    return
+  fi
+  limited 30 docker inspect -f '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.HostConfig.RestartPolicy.Name}}' $ids 2>/dev/null |
+  while read -r name st h pol; do   # только контейнеры с автоперезапуском; остановленные вручную (no) не наши
+    case $pol in always|unless-stopped) ;; *) continue ;; esac
+    n=${name#/}
+    if [ "$st" != running ]; then
+      printf 'ctr-%s\tDocker: контейнер %s не запущен (%s)\n' "$(echo "$n" | tr 'A-Z_.' 'a-z---')" "$n" "$st"
+    elif [ "$h" = unhealthy ]; then
+      printf 'ctr-%s\tDocker: контейнер %s unhealthy\n' "$(echo "$n" | tr 'A-Z_.' 'a-z---')" "$n"
+    fi
+  done
+}
+
+check_power() {
+  local on
+  [ -n "$CHARGER" ] && [ -e "/sys/class/power_supply/$CHARGER/online" ] || return 0
+  on=$(cat "/sys/class/power_supply/$CHARGER/online" 2>/dev/null)
+  [ "$on" = 1 ] || printf 'power\tЗарядка: телефон питается от батареи, входного питания нет (заряд %s%%)\n' "$(battery_cap)"
+}
+
+check_battery() {   # с гистерезисом: сработав на LOW_CAP, замолкает только на зарядке или выше LOW_CAP+5
+  local cap st
+  [ -n "$BATTERY" ] && [ -e "/sys/class/power_supply/$BATTERY/capacity" ] || return 0
+  cap=$(battery_cap); st=$(cat "/sys/class/power_supply/$BATTERY/status" 2>/dev/null)
+  if [ -e "$STATE/lowbat.on" ]; then
+    case $st in Charg*|Full*) rm -f "$STATE/lowbat.on"; return 0 ;; esac
+    case $cap in ''|*[!0-9]*) ;; *) [ "$cap" -ge $((LOW_CAP + 5)) ] && { rm -f "$STATE/lowbat.on"; return 0; } ;; esac
+    printf 'lowbat\tБатарея: %s%% и телефон не заряжается\n' "$cap"
+    return
+  fi
+  [ "$st" = Discharging ] || return 0
+  case $cap in ''|*[!0-9]*) return 0 ;; esac
+  [ "$cap" -le "$LOW_CAP" ] || return 0
+  : >"$STATE/lowbat.on"
+  printf 'lowbat\tБатарея: %s%% и телефон не заряжается\n' "$cap"
+}
+
+check_links() {
+  local l c
+  for l in $WATCH_LINKS; do
+    c=$(cat "/sys/class/net/$l/carrier" 2>/dev/null)
+    [ "$c" = 1 ] || printf 'link-%s\tСеть: у %s нет линка\n' "$l" "$l"
+  done
+}
+
+check_all() { check_disk; check_docker; check_power; check_battery; check_links; }
+
+# --- Состояние проблем: <ключ>.since — когда началась, .open — когда ушло письмо, .txt — описание ---
+
+all_keys() { ls "$STATE" 2>/dev/null | sed -n 's/\.since$//p'; printf '%s\n' "$1"; }
+has_key() { printf '%s\n' "$1" | grep -qx "$2"; }
+text_of() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k{print $2; exit}'; }
+since_of() { cat "$STATE/$1.since" 2>/dev/null || echo 0; }
+
+label() {   # короткое имя для темы письма
+  case $1 in
+    disk) echo "диск" ;; dockerd) echo "Docker" ;; power) echo "зарядка" ;; lowbat) echo "батарея" ;;
+    ctr-*) echo "контейнер ${1#ctr-}" ;; link-*) echo "линк ${1#link-}" ;; *) echo "$1" ;;
+  esac
+}
+
+howlong() {   # <секунды> → «30 ч 12 мин» / «7 мин»
+  if [ "$1" -ge 3600 ]; then printf '%d ч %02d мин' $(($1 / 3600)) $(($1 % 3600 / 60))
+  else printf '%d мин' $(($1 / 60)); fi
+}
+
+hint() {
+  case $1 in
+    disk) echo "Проверьте питание и кабели диска и хаба. Если USB-мост перестал отвечать (в журнале ядра: error -71, device not accepting address), снимите питание с диска или док-станции на 10 секунд и подайте снова." ;;
+    dockerd) echo "Если диск на месте, а Docker стоит — запустите службу docker." ;;
+    ctr-*) echo "docker logs и docker start для контейнера ${1#ctr-}." ;;
+    power) echo "Проверьте питание хаба. Если хаб работает, а телефон не заряжается: отключите телефон, подайте питание на хаб, через 10 секунд подключите телефон." ;;
+    lowbat) echo "Телефон скоро выключится — подайте питание." ;;
+    link-*) echo "Проверьте кабель или устройство, которое подключено через ${1#link-}." ;;
+  esac
+}
+
+snapshot() {
+  local m e f
+  echo "--- Состояние на $(date '+%d.%m.%Y %H:%M:%S')"
+  for m in $WATCH_MOUNTS; do
+    awk -v m="$m" '$2==m{print "смонтирован: "$1" -> "m" ("$4")"; f=1} END{if(!f) print "НЕ смонтирован: "m}' /proc/mounts
+  done
+  for e in $USB_MUST; do
+    if usb_present "${e%%=*}"; then printf 'USB: на месте %s (%s)\n' "$(echo "${e#*=}" | tr '_' ' ')" "${e%%=*}"
+    else printf 'USB: НЕТ %s (%s)\n' "$(echo "${e#*=}" | tr '_' ' ')" "${e%%=*}"; fi
+  done
+  [ -n "$CHARGER" ] && [ -e "/sys/class/power_supply/$CHARGER/online" ] &&
+    echo "питание: online=$(cat "/sys/class/power_supply/$CHARGER/online" 2>/dev/null), батарея $(battery_cap)% ($(cat "/sys/class/power_supply/$BATTERY/status" 2>/dev/null))"
+  ip -4 -br addr 2>/dev/null | grep -vE '^(lo|veth)' | awk '{print "адрес: "$1" "$3}'
+  ip -4 route show default 2>/dev/null | sed 's/^/маршрут: /'
+  limited 20 docker ps -a --format '{{.Names}}: {{.Status}}' 2>/dev/null | sed 's/^/контейнер: /'
+  for f in $TAIL_LOGS; do
+    [ -r "$f" ] || continue
+    echo "--- Последние строки $f"
+    tail -n 8 "$f" | cut -c1-160
+  done
+  dmesg 2>/dev/null | grep -iE 'usb .*error -[0-9]+|I/O error|cannot reset|not accepting address|device offline|Failed to suspend' |
+    tail -n 5 | cut -c1-160 | sed 's/^/ядро: /'
+}
+
+# --- Письма -----------------------------------------------------------------------------------
+
+subject() {   # тема — в base64 (RFC 2047): кириллица в заголовке иначе ломается
+  printf 'Subject: =?utf-8?B?%s?=\n' "$(printf '%s' "$*" | base64 | tr -d '\n')"
+}
+
+queue_mail() {   # читает готовое письмо и ставит в очередь
+  local n f
+  mkdir -p "$STATE/queue" 2>/dev/null || { echo "nura-alert: нет доступа к $STATE" >&2; exit 1; }
+  n=$(( $(cat "$STATE/seq" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$STATE/seq"
+  f="$STATE/queue/q$(date +%s)-$n.eml"
+  cat >"$f"
+  log "в очередь: $(head -n 1 "$f")"
+}
+
+flush_queue() {   # отправляет по порядку; на первой неудаче ждёт следующего цикла
+  local f
+  [ -d "$STATE/queue" ] || return 0
+  for f in "$STATE/queue"/*.eml; do
+    [ -e "$f" ] || continue
+    if limited 90 ssmtp -C "$SSMTP_CONF" -f "$MAIL_FROM" "$MAIL_TO" <"$f" >/dev/null 2>"$f.err"; then
+      log "отправлено: $(head -n 1 "$f")"
+      rm -f "$f" "$f.err"
+    else
+      log "не отправилось, повторю через $INTERVAL с: $(head -n 1 "$f") — $(tail -n 1 "$f.err" 2>/dev/null | cut -c1-120)"
+      return 1
+    fi
+  done
+}
+
+open_keys() { ls "$STATE" 2>/dev/null | sed -n 's/\.open$//p' | tr '\n' ' '; }
+
+# Отчёт о всех открытых проблемах: впервые, напоминание или после добавления новой.
+mail_problem() {   # mail_problem ПРОБЛЕМА|НАПОМИНАНИЕ
+  local kind=$1 now k list=""
+  now=$(date +%s)
+  for k in $(open_keys); do list="$list, $(label "$k")"; done
+  {
+    printf 'From: %s\nTo: %s\n' "$MAIL_FROM" "$MAIL_TO"
+    subject "nura-alert${TAG:+ $TAG}: $kind на $(hostname) —${list#, }"
+    printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n'
+    printf '%s на %s\n%s\n\n' "$kind" "$(hostname)" "$(date '+%d.%m.%Y %H:%M:%S')"
+    for k in $(open_keys); do
+      printf '— %s (уже %s)\n' "$(cat "$STATE/$k.txt")" "$(howlong $((now - $(since_of "$k"))))"
+    done
+    printf '\nЧто сделать:\n'
+    for k in $(open_keys); do printf '%s: %s\n' "$(label "$k")" "$(hint "$k")"; done
+    printf '\n'
+    snapshot
+  } | queue_mail
+}
+
+mail_recovered() {   # mail_recovered <строки «ключ<таб>длительность<таб>описание»>
+  local rest=$1 line d list=""
+  while [ -n "$rest" ]; do          # первая строка и хвост
+    line=${rest%%"$NL"*}
+    case $rest in *"$NL"*) rest=${rest#*"$NL"} ;; *) rest="" ;; esac
+    list="$list, $(label "${line%%"$TAB"*}")"
+  done
+  {
+    printf 'From: %s\nTo: %s\n' "$MAIL_FROM" "$MAIL_TO"
+    subject "nura-alert${TAG:+ $TAG}: ВОССТАНОВЛЕНО на $(hostname) —${list#, }"
+    printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n'
+    printf 'ВОССТАНОВЛЕНО на %s\n%s\n\n' "$(hostname)" "$(date '+%d.%m.%Y %H:%M:%S')"
+    rest=$1
+    while [ -n "$rest" ]; do
+      line=${rest%%"$NL"*}
+      case $rest in *"$NL"*) rest=${rest#*"$NL"} ;; *) rest="" ;; esac
+      d=${line#*"$TAB"}; d=${d%%"$TAB"*}
+      printf '— %s — не работало %s\n' "${line##*"$TAB"}" "$(howlong "$d")"
+    done
+    printf '\n'
+    snapshot
+  } | queue_mail
+}
+
+cycle() {
+  local now problems keys k new="" again=0 resolved=""
+  now=$(date +%s)
+  problems=$(check_all)
+  keys=$(printf '%s\n' "$problems" | cut -f1 | grep -v '^$')
+  for k in $(all_keys "$keys" | sort -u); do
+    if has_key "$keys" "$k"; then
+      if [ ! -e "$STATE/$k.since" ]; then
+        echo "$now" >"$STATE/$k.since"
+        printf '%s\n' "$(text_of "$problems" "$k")" >"$STATE/$k.txt"
+      fi
+      if [ ! -e "$STATE/$k.open" ]; then
+        if [ $((now - $(since_of "$k"))) -ge "$THRESHOLD" ]; then echo "$now" >"$STATE/$k.open"; new="$new$k "; fi
+      elif [ "$REPEAT" -gt 0 ] && [ $((now - $(cat "$STATE/$k.open"))) -ge "$REPEAT" ]; then
+        echo "$now" >"$STATE/$k.open"; again=1
+      fi
+    elif [ -e "$STATE/$k.since" ]; then
+      if [ -e "$STATE/$k.open" ]; then   # описание берём, пока файл на месте
+        resolved="$resolved$k$TAB$((now - $(since_of "$k")))$TAB$(cat "$STATE/$k.txt")"$NL
+      fi
+      rm -f "$STATE/$k.since" "$STATE/$k.open" "$STATE/$k.txt"
+    fi
+  done
+  [ -n "$new" ] && { log "проблема: $(echo $new)"; mail_problem ПРОБЛЕМА; }
+  [ "$again" = 1 ] && { log "напоминание"; mail_problem НАПОМИНАНИЕ; }
+  [ -n "$resolved" ] && { log "восстановилось"; mail_recovered "$resolved"; }
+}
+
+# --- Запуск -----------------------------------------------------------------------------------
+
+case "${1:-}" in
+--check)
+  STATE=$(mktemp -d); trap 'rm -rf "$STATE"' EXIT
+  problems=$(check_all)
+  if [ -n "$problems" ]; then
+    echo "Проблемы:"; printf '%s\n' "$problems" | sed 's/^[^	]*	/— /'
+  else
+    echo "Проблем нет."
+  fi
+  echo; snapshot
+  exit 0 ;;
+--test)
+  {
+    printf 'From: %s\nTo: %s\n' "$MAIL_FROM" "$MAIL_TO"
+    subject "nura-alert${TAG:+ $TAG}: тест с $(hostname)"
+    printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\n'
+    printf 'Тест письма nura-alert с %s\n\nЕсли это письмо пришло, уведомления о сбоях будут доходить.\n\n' "$(hostname)"
+    snapshot
+  } | queue_mail
+  flush_queue; exit $? ;;
+"")
+  ;;
+*)
+  echo "использование: nura-alert [--check|--test]" >&2; exit 2 ;;
+esac
+
+mkdir -p "$STATE"
+log "запуск: письма на $MAIL_TO, порог ${THRESHOLD} с, проверка раз в ${INTERVAL} с"
+while :; do
+  if [ "$(cut -d. -f1 /proc/uptime)" -lt "$GRACE" ]; then sleep "$INTERVAL"; continue; fi   # после загрузки службы ещё поднимаются
+  cycle
+  flush_queue
+  sleep "$INTERVAL"
+done

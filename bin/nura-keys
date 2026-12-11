@@ -56,6 +56,7 @@ EV_SIZE = struct.calcsize(EV_FMT)
 COMBO_WINDOW = 0.15    # с: кнопка без «двойного» значения — ожидание второй кнопки (комбо)
 HOLD_TIME = 0.30       # с: кнопка с «двойным» значением — дольше этого считается удержанием
 DOUBLE_WINDOW = 0.30   # с: пауза между щелчками двойного нажатия
+DOUBLE_COMBO_WINDOW = 0.70   # с: два комбо (VOL+ и VOL- вместе) подряд — поворот на блокировке
 REPEAT_DELAY = 0.45    # с: от нажатия до начала автоповтора
 REPEAT_BRIGHT = 0.25   # с: шаг автоповтора яркости
 REPEAT_SCROLL = 0.07   # с: шаг автоповтора прокрутки htop
@@ -100,7 +101,7 @@ def _screen_size():
 
 
 SCREEN_W, SCREEN_H = _screen_size()  # портрет: 1080x1920 (msm8974), 1080x2340 (sdm660)
-ROT_FILE = "/var/lib/nura-server-shell/rotate"   # 0 — портрет, 1 — альбом (htop и консоль)
+ROT_FILE = "/var/lib/nura-server-shell/rotate"   # 0 — портрет, 1 — альбом, 2 — портрет 180°, 3 — альбом 180°
 # F1..F10 для TERM=linux (htop запущен с ним)
 FKEYS = [b"\x1b[[A", b"\x1b[[B", b"\x1b[[C", b"\x1b[[D", b"\x1b[[E",
          b"\x1b[17~", b"\x1b[18~", b"\x1b[19~", b"\x1b[20~", b"\x1b[21~"]
@@ -137,10 +138,10 @@ if [ -n "$gw" ] && ping -c2 -W2 "$gw" >/dev/null; then echo "Шлюз $gw OK"; e
 exit $rc
 """
 WIFI_ITEM = "wifi"       # особый пункт: свой экран со списком сетей
-ROT_ITEM = "rotate"      # особый пункт: портрет/альбом для htop и консоли
+ROT_ITEM = "rotate"      # особый пункт: ориентация 0/90/180/270 для экрана
 MENU_ITEMS = [
     ("Подключить к Wi-Fi", WIFI_ITEM, None),
-    ("Ориентация htop/консоли", ROT_ITEM, None),
+    ("Ориентация экрана", ROT_ITEM, None),
     ("Перезапустить контейнеры", "Перезапустить контейнеры?", CMD_CONTAINERS),
     ("Переподключить Wi-Fi", "Переподключить Wi-Fi?", CMD_WIFI),
     ("Перезагрузить", "Перезагрузить телефон?", "echo 'Перезагрузка...'; reboot"),
@@ -338,12 +339,14 @@ class Lock:
         self.user = user
         self.out = None
         self.kbd = None
+        self.rot = 0
         self.buf = bytearray()
         self.msg = ""
         self.esc = 0
         self.drawn = 0.0
 
     def start(self):
+        self.rot = portrait_rotation()
         run("setfont", "-C", self.tty_path, "-d", FONT)
         self.out = os.open(self.tty_path, os.O_RDWR | os.O_NOCTTY)
         tty.setraw(self.out)
@@ -352,6 +355,7 @@ class Lock:
         self.msg, self.esc = "", 0
         vt_lockswitch(False)             # снять запрет от аварийно завершённого процесса
         chvt(LOCK_VT)
+        fbcon_rotate(self.rot)           # 0 или 180°: экран блокировки тоже переворачивается
         vt_lockswitch(True)
         run("pkill", "-x", "buffyboard")
         os.write(self.out, b"\x1b[0m\x1b[2J")   # полная очистка — только до запуска клавиатуры
@@ -360,7 +364,7 @@ class Lock:
         # терминала — даём переключению завершиться, иначе tty7 остаётся во весь экран
         # и перерисовка текста затирает клавиатуру
         time.sleep(1.0)
-        self.kbd = subprocess.Popen(buffyboard_cmd(0), stdin=subprocess.DEVNULL,
+        self.kbd = subprocess.Popen(buffyboard_cmd(self.rot), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log("locked")
 
@@ -391,8 +395,39 @@ class Lock:
             except subprocess.TimeoutExpired:
                 self.kbd.kill()
                 self.kbd.wait()
-        self.kbd = subprocess.Popen(buffyboard_cmd(0), stdin=subprocess.DEVNULL,
+        self.kbd = subprocess.Popen(buffyboard_cmd(self.rot), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def toggle_rotation(self):
+        """Перевернуть экран блокировки 0° <-> 180°, сохранить набранный пароль.
+
+        Вызывается двумя комбо подряд на блокировке (VOL+ и VOL− вместе, дважды)
+        и `nura-ctl rotate`. Клавиатуру buffyboard нужно перезапустить: её
+        ориентация задаётся только при старте.
+        """
+        if self.out is None:
+            return
+        rot = 2 if self.rot == 0 else 0
+        self.rot = rot
+        set_rotation(rot)
+        if self.kbd:
+            self.kbd.terminate()
+            try:
+                self.kbd.wait(2)
+            except subprocess.TimeoutExpired:
+                self.kbd.kill()
+                self.kbd.wait()
+            self.kbd = None
+        fbcon_rotate(rot)
+        try:
+            os.write(self.out, b"\x1b[0m\x1b[2J")
+        except OSError:
+            return
+        self.draw()
+        time.sleep(0.3)                  # дать ядру применить поворот до клавиатуры
+        self.kbd = subprocess.Popen(buffyboard_cmd(rot), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(f"lock rotation -> {rot}")
 
     # --- счётчик ошибок (на диске: перезапуск службы его не сбрасывает) ---
     @staticmethod
@@ -512,10 +547,19 @@ class Lock:
 def get_rotation():
     try:
         with open(ROT_FILE) as f:
-            rot = 1 if f.read().strip() == "1" else 0
-    except OSError:
+            rot = int(f.read().strip())
+    except (OSError, ValueError):
         return 0
+    if rot not in (0, 1, 2, 3):
+        rot = 0
     return rot if rot == 0 or rotation_supported() else 0
+
+
+def portrait_rotation():
+    """Поворот для экранов, которые остаются портретными: табло, меню, блокировка,
+    ввод Wi-Fi. Альбомные режимы 1/3 к ним не применяются; 0 и 180° — применяются."""
+    rot = get_rotation()
+    return rot if rot in (0, 2) else 0
 
 
 def set_rotation(rot):
@@ -525,7 +569,7 @@ def set_rotation(rot):
 
 
 def fbcon_rotate(rot):
-    """Повернуть текущую (активную) консоль: 0 — портрет, 1 — на 90° по часовой."""
+    """Повернуть текущую (активную) консоль: 0 — 0°, 1 — 90°, 2 — 180°, 3 — 270°."""
     try:
         with open("/sys/class/graphics/fbcon/rotate", "w") as f:
             f.write(str(rot))
@@ -553,6 +597,10 @@ def to_logical(x, y, rot):
     """Координаты касания (портрет) -> координаты на повёрнутой консоли."""
     if rot == 1:                 # по часовой: верх консоли — правый край телефона
         return y, SCREEN_W - 1 - x
+    if rot == 2:                 # 180°: и x, и y зеркалятся
+        return SCREEN_W - 1 - x, SCREEN_H - 1 - y
+    if rot == 3:                 # против часовой
+        return SCREEN_H - 1 - y, x
     return x, y
 
 
@@ -576,7 +624,7 @@ class Top:
     def start(self):
         self.rot = get_rotation()
         # портрет — мелкий шрифт (90 колонок, видна вся строка F1..F10), альбом — обычный (120)
-        run("setfont", "-C", self.tty_path, FONT if self.rot else TOP_FONT_PORTRAIT)
+        run("setfont", "-C", self.tty_path, FONT if self.rot in (1, 3) else TOP_FONT_PORTRAIT)
         chvt(TOP_VT)
         fbcon_rotate(self.rot)
         self.out = os.open(self.tty_path, os.O_RDWR | os.O_NOCTTY)
@@ -585,7 +633,7 @@ class Top:
         winsz = fcntl.ioctl(self.out, termios.TIOCGWINSZ, b"\0" * 8)
         rows, cols = struct.unpack("HHHH", winsz)[:2]
         # размер символа — по полному размеру терминала (до появления клавиатуры)
-        lw, lh = (SCREEN_H, SCREEN_W) if self.rot else (SCREEN_W, SCREEN_H)
+        lw, lh = (SCREEN_H, SCREEN_W) if self.rot in (1, 3) else (SCREEN_W, SCREEN_H)
         self.cell = (lw // max(cols, 1), lh // max(rows, 1))
         pid, master = pty.fork()
         if pid == 0:
@@ -841,9 +889,11 @@ class WifiJoin:
         self.ssid = None
         self.proc = None
         self.kbd = None
+        self.rot = 0
         self.started = 0.0
 
     def start(self):
+        self.rot = portrait_rotation()
         run("pkill", "-x", "buffyboard")
         run("setfont", "-C", self.tty_path, "-d", FONT)   # крупно, как меню: 33 колонки
         try:
@@ -857,8 +907,9 @@ class WifiJoin:
             ["sh", "-c", f'exec {WIFI_JOIN} "$1" <>{self.tty_path} >&0 2>&0',
              "sh", self.ssid], env=ENV, start_new_session=True)
         chvt(WIFI_VT)
+        fbcon_rotate(self.rot)
         time.sleep(1.5)                       # как у консоли: buffyboard после открытия tty
-        self.kbd = subprocess.Popen(["buffyboard"], stdin=subprocess.DEVNULL,
+        self.kbd = subprocess.Popen(buffyboard_cmd(self.rot), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.started = time.time()
         log(f"wifi join started: {self.ssid!r}")
@@ -924,19 +975,32 @@ class Menu:
         self.proc = None
         self.lines = []
         self.rc = None
+        self.rot = 0
         self._buf = b""
 
     # --- служебное ---
     def start(self):
-        run("setfont", "-C", self.tty_path, "-d", FONT)
+        # На 720x1280 удвоенный шрифт оставляет всего 20 строк — меню из 7 пунктов
+        # не помещается вместе с подсказками. Там берём обычный 16x32 (45x40).
+        try:
+            with open("/sys/class/graphics/fb0/virtual_size") as f:
+                h = int(f.read().strip().split(",")[1])
+        except (OSError, ValueError):
+            h = SCREEN_H
+        if h >= 1600:
+            run("setfont", "-C", self.tty_path, "-d", FONT)
+        else:
+            run("setfont", "-C", self.tty_path, FONT)
         self.out = os.open(self.tty_path, os.O_WRONLY | os.O_NOCTTY)
         try:   # 30 строк на 1920 px, 36 — на 2340 px
             rows, cols = struct.unpack("HHHH", fcntl.ioctl(self.out, termios.TIOCGWINSZ, b"\0" * 8))[:2]
             self.ROWS, self.COLS, self.ROW_PX = rows, cols, SCREEN_H // max(rows, 1)
         except OSError:
             pass
+        self.rot = portrait_rotation()
         self.screen, self.sel = "list", 0
         chvt(MENU_VT)
+        fbcon_rotate(self.rot)
         self.draw()
         log("menu started")
 
@@ -993,15 +1057,16 @@ class Menu:
     # --- экраны ---
     def draw(self):
         self.w("\x1b[?25l\x1b[0m\x1b[2J")
+        b = max(self.ROWS - 1, 3)
         if self.screen == "list":
             self.at(0, " МЕНЮ", "1;33")
             for i, (label, _, _) in enumerate(MENU_ITEMS):
                 style = "1;37;44" if i == self.sel else "30;47"
                 self.block(self.item_rows(i), label, style)
-            self.at(23, " VOL +/-: выбор", "1;37")
-            self.at(24, " Касание пункта: выполнить", "1;37")
-            self.at(25, " VOL+ дважды: выход", "1;37")
-            self.at(26, f" Без действий {IDLE_MENU} с: выход", "37")
+            self.at(b - 3, " VOL +/-: выбор", "1;37")
+            self.at(b - 2, " Касание пункта: выполнить", "1;37")
+            self.at(b - 1, " VOL+ дважды: выход", "1;37")
+            self.at(b, f" Без действий {IDLE_MENU} с: выход", "37")
         elif self.screen == "nets":
             self.at(0, " Wi-Fi: выберите сеть", "1;33")
             if not self.nets:
@@ -1012,10 +1077,10 @@ class Menu:
             back = len(self.nets)
             self.block(self.item_rows(back), "Назад",
                        "1;37;44" if self.sel == back else "30;47")
-            self.at(23, " # сигнал * текущая + сохранена", "37")
-            self.at(24, " VOL +/-: выбор", "1;37")
-            self.at(25, " Касание сети: подключить", "1;37")
-            self.at(26, " VOL+ дважды: выход", "1;37")
+            self.at(b - 3, " # сигнал * текущая + сохранена", "37")
+            self.at(b - 2, " VOL +/-: выбор", "1;37")
+            self.at(b - 1, " Касание сети: подключить", "1;37")
+            self.at(b, " VOL+ дважды: выход", "1;37")
         elif self.screen == "confirm":
             self.at(0, " " + MENU_ITEMS[self.item][1], "1;33")
             self.at(2, " Коснитесь ДА или НЕТ", "1;37")
@@ -1023,17 +1088,17 @@ class Menu:
             no_style = "1;37;42" if not self.confirm_yes else "37;42"
             self.block(self.YES_ROWS, ("> ДА <" if self.confirm_yes else "ДА"), yes_style)
             self.block(self.NO_ROWS, ("> НЕТ <" if not self.confirm_yes else "НЕТ"), no_style)
-            self.at(24, " VOL +/-: выбор", "1;37")
+            self.at(b - 1, " VOL +/-: выбор", "1;37")
         else:
             self.at(0, " " + self.title, "1;33")
             for n, line in enumerate(self.lines[-20:]):
                 self.at(2 + n, " " + line)
             if self.screen == "run":
-                self.at(24, " Выполняется...", "1;33")
+                self.at(b - 1, " Выполняется...", "1;33")
             else:
                 ok = self.rc == 0
-                self.at(24, " Готово" if ok else f" Ошибка (код {self.rc})", "1;32" if ok else "1;31")
-                self.at(26, " Касание: назад в меню", "1;37")
+                self.at(b - 1, " Готово" if ok else f" Ошибка (код {self.rc})", "1;32" if ok else "1;31")
+                self.at(b, " Касание: назад в меню", "1;37")
 
     # --- ввод ---
     def key(self, direction):
@@ -1059,18 +1124,32 @@ class Menu:
                         return None
                     if MENU_ITEMS[i][1] == ROT_ITEM:
                         if not rotation_supported():
-                            self.show_result("Ориентация htop и консоли", [
+                            self.show_result("Ориентация экрана", [
                                 "Ядро не умеет поворачивать",
                                 "консоль: выключена опция",
                                 "FRAMEBUFFER_CONSOLE_ROTATION.",
                                 "", "Остаётся портретная."], 1)
                             return None
-                        rot = 1 - get_rotation()
+                        # порядок: портрет -> перевёрнутый портрет -> альбом -> перевёрнутый альбом.
+                        # Так 180° (частая need при нерабочем углу тачскрина) — в одном касании от 0.
+                        order = (0, 2, 1, 3)
+                        rot = order[(order.index(get_rotation()) + 1) % 4]
                         set_rotation(rot)
+                        self.rot = portrait_rotation()
+                        fbcon_rotate(self.rot)
                         log(f"rotation -> {rot}")
-                        self.show_result("Ориентация htop и консоли",
-                                         ["Альбомная (120 колонок)" if rot else "Портретная (90/67 колонок)",
-                                          "", "Применится при следующем", "открытии htop или консоли"], 0)
+                        names = {0: "Портретная",
+                                 1: "Альбомная (htop/консоль)",
+                                 2: "Перевёрнутая портретная (180°)",
+                                 3: "Перевёрнутая альбомная (htop/консоль)"}
+                        extra = (["Табло, меню и блокировка тоже",
+                                  "перевёрнуты."] if rot == 2 else
+                                 ["Табло, меню и блокировка",
+                                  "остаются портретными."])
+                        self.show_result("Ориентация экрана",
+                                         [names[rot], ""] + extra +
+                                         ["", "Меню повёрнуто сразу;",
+                                          "htop/консоль — при открытии."], 0)
                         return None
                     if MENU_ITEMS[i][2] is None:
                         return "exit"
@@ -1225,6 +1304,7 @@ class Keys:
         self.held = None
         self.next_repeat = 0.0
         self.lock = False        # после комбо/двойного — игнор до отпускания всех кнопок
+        self.last_combo = 0.0    # время первого комбо: второе подряд на блокировке — поворот
         self.last_input = time.monotonic()
 
     # --- режимы ---
@@ -1255,6 +1335,7 @@ class Keys:
             self.locker.start()
         else:
             chvt(STATUS_VT)
+            fbcon_rotate(portrait_rotation())   # табло тоже переворачивается в 180°
         log(f"mode {old} -> {mode}")
 
     def do_lock(self, blank=False):
@@ -1271,7 +1352,7 @@ class Keys:
     def has_double(self, key):
         """Есть ли у кнопки в текущем режиме значение «двойное нажатие»."""
         if self.mode == "lock":
-            return False                 # в блокировке — только яркость
+            return False                 # в блокировке одиночные — яркость, поворот — двойное комбо
         if self.mode in ("menu", "wifi"):
             return key == UP
         if self.mode == "console":
@@ -1279,7 +1360,18 @@ class Keys:
         return True
 
     def combo(self):
-        if self.mode == "lock" or (self.mode == "menu" and self.menu.busy()):
+        now = time.monotonic()
+        if self.mode == "lock":
+            # На блокировке одиночное комбо ничего не делает (как и раньше),
+            # а два комбо подряд — поворот 0° <-> 180°, чтобы ввести пароль
+            # на перевёрнутом экране при нерабочем угле тачскрина.
+            if now - self.last_combo <= DOUBLE_COMBO_WINDOW:
+                self.last_combo = 0.0
+                self.locker.toggle_rotation()
+            else:
+                self.last_combo = now
+            return
+        if self.mode == "menu" and self.menu.busy():
             return
         self.set_mode("top" if self.mode == "status" else "status")
 
@@ -1381,6 +1473,7 @@ class Keys:
         if self.mode != "menu" or self.menu.busy():
             return
         self.last_input = now
+        x, y = to_logical(x, y, self.menu.rot)
         r = self.menu.touch(x, y)
         if r == "exit":
             self.set_mode("status")
@@ -1503,13 +1596,17 @@ def main():
     os.set_blocking(sig_r, False)
     os.set_blocking(sig_w, False)
     signal.set_wakeup_fd(sig_w)
-    SIG_LOCK, SIG_UNLOCK = signal.SIGRTMIN + 1, signal.SIGRTMIN + 2
-    for s in (signal.SIGUSR1, signal.SIGUSR2, signal.SIGHUP, SIG_LOCK, SIG_UNLOCK):
+    SIG_LOCK, SIG_UNLOCK, SIG_ROTATE = (signal.SIGRTMIN + 1, signal.SIGRTMIN + 2,
+                                        signal.SIGRTMIN + 3)
+    for s in (signal.SIGUSR1, signal.SIGUSR2, signal.SIGHUP, SIG_LOCK, SIG_UNLOCK, SIG_ROTATE):
         signal.signal(s, lambda *a: None)
     Console().getty_stop()                    # на случай перезапуска из режима консоли
     if k.lock_enabled:
         log(f"screen lock: on, user {k.locker.user}")
         k.do_lock()                           # при запуске (загрузке) — сразу блокировка
+    else:
+        chvt(STATUS_VT)                       # без блокировки табло тоже должно быть повёрнуто
+        fbcon_rotate(portrait_rotation())
 
     evfds = [os.open(d, os.O_RDONLY) for d in keys_devs + power_devs]
     tfd = os.open(touch_dev, os.O_RDONLY) if touch_dev else None
@@ -1558,6 +1655,8 @@ def main():
                 elif s == SIG_UNLOCK and k.mode == "lock":
                     log("unlocked remotely (nura-ctl unlock)")
                     k.set_mode("status")
+                elif s == SIG_ROTATE and k.mode == "lock":
+                    k.locker.toggle_rotation()
                 elif k.mode == "lock":
                     log(f"signal {s} ignored: locked")
                 elif s == signal.SIGUSR1:

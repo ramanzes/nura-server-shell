@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-or-later
+description="nura-alert: письма о сбоях — диск, Docker, зарядка, батарея"
+command=/usr/local/bin/nura-alert
+supervisor=supervise-daemon
+respawn_delay=30
+respawn_max=0
+output_log="/var/log/nura-alert.log"
+error_log="/var/log/nura-alert.log"
+
+depend() {
+	need networkmanager
+	after docker
+}

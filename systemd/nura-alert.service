@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Письма о сбоях — диск, Docker, зарядка, батарея.
+# Включение: cp config/nura-alert.conf /etc/conf.d/nura-alert && правка && systemctl enable --now nura-alert
+[Unit]
+Description=Mail alerts when the disk, Docker or charging fail
+After=NetworkManager.service docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/nura-alert
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

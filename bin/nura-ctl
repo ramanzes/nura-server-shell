@@ -7,6 +7,7 @@
 #   nura-ctl menu      = VOL+ дважды        (меню)
 #   nura-ctl lock      = короткое нажатие питания (погасить экран и заблокировать)
 #   nura-ctl unlock    = снять блокировку без пароля (администратор по SSH)
+#   nura-ctl rotate    = перевернуть экран блокировки 0° <-> 180°
 rt() { python3 -c "import signal; print(int(signal.SIGRTMIN) + $1)"; }
 case "${1:-}" in
   top) sig=USR1 ;;
@@ -14,7 +15,8 @@ case "${1:-}" in
   menu) sig=HUP ;;
   lock) sig=$(rt 1) ;;
   unlock) sig=$(rt 2) ;;
-  *) sed -n '4,9p' "$0"; exit 2 ;;
+  rotate) sig=$(rt 3) ;;
+  *) sed -n '4,10p' "$0"; exit 2 ;;
 esac
 if [ -d /run/systemd/system ]; then
   exec systemctl kill --kill-whom=main -s "$sig" nura-keys
