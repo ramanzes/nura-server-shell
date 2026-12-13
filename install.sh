@@ -98,16 +98,19 @@ rm -f /usr/local/bin/bacon-keys /usr/local/bin/bacon-status /usr/local/bin/bacon
 # --- файлы ---
 say "Установка файлов"
 install -m 755 "$SRC/bin/nura-status" "$SRC/bin/nura-keys" "$SRC/bin/nura-wifi-join" \
-  "$SRC/bin/nura-ctl" /usr/local/bin/
+  "$SRC/bin/nura-ctl" "$SRC/bin/nura-watchdog" /usr/local/bin/
 install -d -m 700 /root/.config/htop
 install -m 644 "$SRC/config/htoprc" /root/.config/htop/htoprc
 install -d /etc/sysctl.d /etc/modules-load.d /usr/local/share
 echo "$VERSION" > /usr/local/share/nura-server-shell.version
 if [ $INIT = systemd ]; then
-  install -m 644 "$SRC/systemd/nura-status.service" "$SRC/systemd/nura-keys.service" /etc/systemd/system/
+  install -m 644 "$SRC/systemd/nura-status.service" "$SRC/systemd/nura-keys.service" \
+    "$SRC/systemd/nura-watchdog.service" /etc/systemd/system/
 else
-  install -m 755 "$SRC/openrc/nura-status" "$SRC/openrc/nura-keys" /etc/init.d/
+  install -m 755 "$SRC/openrc/nura-status" "$SRC/openrc/nura-keys" \
+    "$SRC/openrc/nura-watchdog" /etc/init.d/
 fi
+[ -e /etc/nura-watchdog.conf ] || install -m 644 "$SRC/config/nura-watchdog.conf" /etc/nura-watchdog.conf
 # мигание светодиода (триггер pattern)
 if modprobe ledtrig-pattern 2>/dev/null; then
   echo ledtrig-pattern > /etc/modules-load.d/ledtrig-pattern.conf
@@ -171,17 +174,19 @@ fi
 if [ $INIT = systemd ]; then
   systemctl daemon-reload
   systemctl kill -s HUP systemd-logind 2>/dev/null || true
-  systemctl enable -q nura-status.service nura-keys.service
-  systemctl restart nura-status.service nura-keys.service
+  systemctl enable -q nura-status.service nura-keys.service nura-watchdog.service
+  systemctl restart nura-status.service nura-keys.service nura-watchdog.service
 else
   pkill -HUP -x elogind-daemon 2>/dev/null || pkill -HUP -x elogind 2>/dev/null || true
   rc-update add nura-status default >/dev/null
   rc-update add nura-keys default >/dev/null
+  rc-update add nura-watchdog default >/dev/null
   rc-service nura-status restart >/dev/null 2>&1 || rc-service nura-status start
   rc-service nura-keys restart >/dev/null 2>&1 || rc-service nura-keys start
+  rc-service nura-watchdog restart >/dev/null 2>&1 || rc-service nura-watchdog start
 fi
 sleep 2
-for s in nura-status nura-keys; do
+for s in nura-status nura-keys nura-watchdog; do
   if [ $INIT = systemd ]; then systemctl is-active -q "$s"; else rc-service "$s" status >/dev/null 2>&1; fi \
     && say "$s: работает" || warn "$s: не запустился (journalctl -u $s / /var/log/nura-keys.log)"
 done

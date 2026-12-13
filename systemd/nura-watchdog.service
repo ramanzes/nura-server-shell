@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# nura-watchdog: перезапуск сети и, при необходимости, ребут устройства.
+[Unit]
+Description=Nura network watchdog (restart network, then reboot if it stays down)
+After=network.target NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nura-watchdog
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
