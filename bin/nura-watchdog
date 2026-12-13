@@ -1,0 +1,226 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 ramanzes — https://github.com/ramanzes/nura-server-shell
+# nura-watchdog — защита от потери сети на сервере-телефоне.
+#
+# Если шлюз недоступен по всем default-маршрутам NET_TIMEOUT секунд (по умолчанию
+# 15 минут), перезапускается NetworkManager. Если за GRACE секунд (5 минут) сеть
+# не вернулась — устройство перезагружается, но не чаще REBOOT_LIMIT раз за
+# REBOOT_WINDOW (защита от цикла). Если сеть есть, а туннель (TUNNEL_SERVICE) нет,
+# перезапускается только туннель; устройство не ребутится.
+#
+# Настройки: /etc/nura-watchdog.conf. Флаг обслуживания: touch /run/nura-watchdog.skip
+# Проверка без действий: DRY_RUN=1. Состояние: /var/lib/nura-watchdog/state.
+set -u
+
+CONF=${CONF:-/etc/nura-watchdog.conf}
+[ -f "$CONF" ] && . "$CONF"
+
+: "${ENABLED:=1}"
+: "${CHECK_INTERVAL:=60}"
+: "${BOOT_GRACE:=300}"
+: "${NET_TIMEOUT:=900}"
+: "${GRACE:=300}"
+: "${REBOOT_LIMIT:=3}"
+: "${REBOOT_WINDOW:=21600}"
+: "${TUNNEL_SERVICE:=}"
+: "${TUNNEL_TIMEOUT:=300}"
+: "${DRY_RUN:=0}"
+: "${MAINTENANCE_FILE:=/run/nura-watchdog.skip}"
+: "${STATE_DIR:=/var/lib/nura-watchdog}"
+: "${LOG:=/var/log/nura-watchdog.log}"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+STATE=$STATE_DIR/state
+
+if [ -d /run/systemd/system ]; then INIT=systemd; else INIT=openrc; fi
+
+log() {
+	msg="$(date '+%F %T') $*"
+	logger -t nura-watchdog "$*" 2>/dev/null || true
+	echo "$msg" >> "$LOG"
+	if [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+		tail -c 524288 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+save_state() {
+	printf 'state_boot_id=%s\nbad_since=%s\nrestarted_at=%s\ntunnel_bad_since=%s\nreboot_times="%s"\n' \
+		"$state_boot_id" "$bad_since" "$restarted_at" "$tunnel_bad_since" "$reboot_times" > "$STATE"
+}
+
+gw_ok() {
+	[ "${NURA_WATCHDOG_TEST_DOWN:-0}" = 1 ] && return 1
+	routes=$(ip -4 route show default 2>/dev/null)
+	[ -n "$routes" ] || return 1
+	ok=0
+	while read -r line; do
+		[ -n "$line" ] || continue
+		gw=$(printf '%s\n' "$line" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1);exit}}')
+		dev=$(printf '%s\n' "$line" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1);exit}}')
+		[ -n "$dev" ] || continue
+		if [ -n "$gw" ]; then
+			ping -I "$dev" -c2 -W2 -q "$gw" >/dev/null 2>&1 && { ok=1; break; }
+		else
+			ping -I "$dev" -c2 -W2 -q 1.1.1.1 >/dev/null 2>&1 && { ok=1; break; }
+		fi
+	done <<EOF
+$routes
+EOF
+	[ "$ok" = 1 ]
+}
+
+tunnel_ok() {
+	[ -n "$TUNNEL_SERVICE" ] || return 0
+	for s in $TUNNEL_SERVICE; do
+		if [ "$INIT" = systemd ]; then
+			systemctl is-active --quiet "$s" || return 1
+		else
+			rc-service "$s" status >/dev/null 2>&1 || return 1
+		fi
+	done
+	return 0
+}
+
+restart_network() {
+	if [ "$DRY_RUN" = 1 ]; then log "DRY_RUN: would restart NetworkManager"; return 0; fi
+	log "restart NetworkManager"
+	if [ "$INIT" = systemd ]; then
+		systemctl restart NetworkManager 2>/dev/null || systemctl start NetworkManager 2>/dev/null || return 1
+	else
+		rc-service networkmanager restart 2>/dev/null || rc-service networkmanager start 2>/dev/null || return 1
+	fi
+}
+
+restart_tunnel() {
+	[ -n "$TUNNEL_SERVICE" ] || return 0
+	for s in $TUNNEL_SERVICE; do
+		if [ "$DRY_RUN" = 1 ]; then log "DRY_RUN: would restart tunnel $s"; continue; fi
+		log "restart tunnel $s"
+		if [ "$INIT" = systemd ]; then
+			systemctl is-active --quiet "$s" || systemctl restart "$s" 2>/dev/null || log "tunnel $s restart failed"
+		else
+			rc-service "$s" status >/dev/null 2>&1 || rc-service "$s" restart >/dev/null 2>&1 || log "tunnel $s restart failed"
+		fi
+	done
+}
+
+prune_reboots() {
+	now=$1
+	out=""
+	for t in $reboot_times; do
+		[ $((now - t)) -le "$REBOOT_WINDOW" ] && out="$out $t"
+	done
+	reboot_times="${out# }"
+}
+
+reboot_allowed() {
+	prune_reboots "$(date +%s)"
+	n=0
+	for t in $reboot_times; do n=$((n + 1)); done
+	[ "$n" -lt "$REBOOT_LIMIT" ]
+}
+
+do_reboot() {
+	if [ "$DRY_RUN" = 1 ]; then
+		log "DRY_RUN: would reboot (network down)"
+		restarted_at=$(date +%s)
+		save_state
+		return 0
+	fi
+	reboot_times="${reboot_times:+$reboot_times }$(date +%s)"
+	save_state
+	log "REBOOT: network down for $((NET_TIMEOUT / 60)) + $((GRACE / 60)) min"
+	sync
+	if [ "$INIT" = systemd ]; then systemctl reboot; else reboot; fi
+}
+
+cur_boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+state_boot_id=""
+bad_since=0
+restarted_at=0
+tunnel_bad_since=0
+reboot_times=""
+[ -f "$STATE" ] && . "$STATE"
+if [ "$state_boot_id" != "$cur_boot_id" ]; then
+	state_boot_id=$cur_boot_id
+	bad_since=0
+	restarted_at=0
+	tunnel_bad_since=0
+	save_state
+fi
+
+log "started (init=$INIT, dry_run=$DRY_RUN, net_timeout=${NET_TIMEOUT}s, grace=${GRACE}s)"
+
+while :; do
+	if [ "$ENABLED" != 1 ]; then
+		sleep "$CHECK_INTERVAL"
+		continue
+	fi
+	now=$(date +%s)
+	up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	if [ "$up" -lt "$BOOT_GRACE" ]; then
+		sleep "$CHECK_INTERVAL"
+		continue
+	fi
+	if [ -e "$MAINTENANCE_FILE" ]; then
+		if [ "$bad_since" != 0 ] || [ "$restarted_at" != 0 ]; then
+			log "maintenance flag: reset timers"
+			bad_since=0
+			restarted_at=0
+			save_state
+		fi
+		sleep "$CHECK_INTERVAL"
+		continue
+	fi
+
+	if gw_ok; then
+		if [ "$bad_since" != 0 ] || [ "$restarted_at" != 0 ]; then
+			log "gateway restored"
+			bad_since=0
+			restarted_at=0
+			save_state
+		fi
+		if [ -n "$TUNNEL_SERVICE" ]; then
+			if tunnel_ok; then
+				if [ "$tunnel_bad_since" != 0 ]; then
+					tunnel_bad_since=0
+					save_state
+					log "tunnel OK"
+				fi
+			else
+				[ "$tunnel_bad_since" = 0 ] && { tunnel_bad_since=$now; save_state; }
+				if [ $((now - tunnel_bad_since)) -ge "$TUNNEL_TIMEOUT" ]; then
+					log "tunnel inactive > ${TUNNEL_TIMEOUT}s"
+					restart_tunnel
+					tunnel_bad_since=0
+					save_state
+				fi
+			fi
+		fi
+	else
+		if [ "$bad_since" = 0 ]; then
+			bad_since=$now
+			save_state
+			log "no gateway (waiting)"
+		fi
+		if [ "$restarted_at" = 0 ]; then
+			if [ $((now - bad_since)) -ge "$NET_TIMEOUT" ]; then
+				log "no gateway for ${NET_TIMEOUT}s"
+				restart_network
+				restarted_at=$now
+				save_state
+			fi
+		elif [ $((now - restarted_at)) -ge "$GRACE" ]; then
+			if reboot_allowed; then
+				do_reboot
+			else
+				log "still no gateway; reboot limit reached (${REBOOT_LIMIT}/${REBOOT_WINDOW}s)"
+				restarted_at=$now
+				save_state
+			fi
+		fi
+	fi
+	sleep "$CHECK_INTERVAL"
+done

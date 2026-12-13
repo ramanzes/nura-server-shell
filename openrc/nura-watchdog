@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-or-later
+# nura-watchdog: перезапуск сети и, при необходимости, ребут устройства.
+description="Nura network watchdog: restart network, then reboot if it stays down"
+command=/usr/local/bin/nura-watchdog
+supervisor=supervise-daemon
+respawn_delay=30
+respawn_max=0
+
+depend() {
+	after networkmanager
+}
